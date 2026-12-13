@@ -3,4 +3,7 @@ cat > .gitignore << 'EOF'
 __pycache__/
 .DS_Store
 .ipynb_checkpoints/
+logs/
+nets/
+ergebnisse*.txt
 EOF

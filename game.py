@@ -38,6 +38,7 @@ class Game:
         # Jeder muss in die gegenüberliegende Zacke.
         self.start_points = [0, 3]
         self.target_points = [(p + 3) % 6 for p in self.start_points]
+        # Zielzacken einmal vorab berechnen, sie werden ständig gebraucht
         self.targets = [set(self.point_cells(p)) for p in self.target_points]
 
         # Spielstand: Feld -> Spielernummer. Leere Felder kommen nicht vor.
@@ -152,6 +153,11 @@ class Game:
         else:
             self.current = 1 - self.current   # bei 2 Spielern: 0 <-> 1
         return previous
+
+    def pass_turn(self):
+        """Der Spieler am Zug hat keinen legalen Zug (alle Figuren eingeklemmt) und setzt aus."""
+        self.current = 1 - self.current
+        self.move_count += 1
 
     def undo_move(self, start, dest, previous):
         """Nimmt einen mit make_move ausgeführten Zug zurück."""

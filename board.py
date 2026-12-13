@@ -1,11 +1,25 @@
+import argparse
 import math
+import os
 import threading
 import pygame
 
 from game import Game, POINTS
-from ai import greedy_move, minimax_move
+from ai import all_moves, greedy_move, minimax_move
 
-N = 4                # Reihen pro Zacke (4 = Standardbrett, 121 Felder)
+# Startoptionen, z.B.:  python board.py --net nets/lauf_30k.npz
+#                       python board.py --n 3 --no-edge
+parser = argparse.ArgumentParser(description="Sternhalma spielen")
+parser.add_argument("--n", type=int, default=4, help="Reihen pro Zacke (3 = klein, 4 = Standard)")
+parser.add_argument("--edge", action=argparse.BooleanOptionalAction, default=True,
+                    help="5. Reihe mit Figuren füllen (--no-edge: ohne)")
+parser.add_argument("--net", default=None, help="Netz-Datei für die Stufe RL")
+args = parser.parse_args()
+
+N = args.n
+INCLUDE_EDGE = args.edge
+HERE = os.path.dirname(os.path.abspath(__file__))   # Ordner, in dem board.py liegt
+NET_FILE = args.net or os.path.join(HERE, "nets", f"value_net_n{N}{'_edge' if INCLUDE_EDGE else ''}.npz")
 START_SIZE = 800     # Fenstergröße beim Start (quadratisch)
 
 BACKGROUND = (235, 225, 205)
@@ -34,6 +48,21 @@ AI_LEVELS = [
     ("stark", lambda g: minimax_move(g, depth=3, beam=20)),
 ]
 
+# Falls es ein trainiertes Netz für diese Brettgröße gibt: als dritte Stufe "RL" anbieten
+if os.path.exists(NET_FILE):
+    from rl import ValueNet, Encoder, choose
+    from netsearch import search_move
+    net = ValueNet.load(NET_FILE)
+    encoder = Encoder(Game(N, include_edge=INCLUDE_EDGE))
+    if net.W1.shape[1] == encoder.size:
+        AI_LEVELS.append(("RL", lambda g: choose(g, net, encoder)[0]))
+        AI_LEVELS.append(("RL + Suche", lambda g: search_move(g, net, encoder, depth=3, beam=10)))
+        print(f"Netz geladen: {NET_FILE}")
+    else:
+        print(f"{NET_FILE} passt nicht zur Eingabe von rl.py (altes Netz?). Bitte neu trainieren: python rl.py")
+else:
+    print(f"Kein Netz für dieses Brett gefunden ({NET_FILE}), Stufe RL nicht verfügbar")
+
 # 3 der 6 Nachbarrichtungen genügen für die Linien, sonst zeichnen wir jede doppelt
 LINE_DIRECTIONS = [(1, -1, 0), (1, 0, -1), (0, 1, -1)]
 
@@ -46,7 +75,7 @@ def layout(w, h):
     global W, H, K, S, font, big_font, small_font, lines, triangles
     W, H = w, h
     K = max(min(w, h) / 800, 0.3)    # Skalierungsfaktor, nicht kleiner als 0.3
-    S = 24 * K                       # Abstandsmaß des Bretts in Pixel
+    S = 24 * K * 4 / N               # Abstandsmaß des Bretts in Pixel (kleines Brett größer zeichnen)
     font = pygame.font.SysFont(None, round(40 * K))
     big_font = pygame.font.SysFont(None, round(80 * K))
     small_font = pygame.font.SysFont(None, round(28 * K))
@@ -110,7 +139,7 @@ def draw_piece(surface, pos, player):
     """Zeichnet eine Spielfigur als Murmel: Schatten, Kugel, Umriss, Glanzpunkt."""
     base, shine, _ = PLAYERS[player]
     x, y = pos
-    r = 13 * K
+    r = 13 * K * 4 / N
     pygame.draw.circle(surface, (60, 50, 40), (x + 2 * K, y + 3 * K), r)        # Schatten
     pygame.draw.circle(surface, base, (x, y), r)                                 # Kugel
     pygame.draw.circle(surface, (20, 20, 20), (x, y), r, width=1)                # Umriss
@@ -145,7 +174,7 @@ def start_ai(game, level):
     return job
 
 
-game = Game(N, include_edge=True)
+game = Game(N, include_edge=INCLUDE_EDGE)
 
 pygame.init()
 # RESIZABLE: Das Fenster lässt sich mit der Maus am Rand größer und kleiner ziehen
@@ -160,7 +189,7 @@ anim = None        # laufende Zuganimation: {"path", "start", "dest"}
 clocks = [0, 0]    # verbrauchte Bedenkzeit pro Spieler in Millisekunden
 computer = [False, True]   # welche Spieler vom Computer gespielt werden (Weiß, Schwarz)
 ai_job = None      # laufende KI-Berechnung
-ai_level = 1       # Index in AI_LEVELS
+ai_level = len(AI_LEVELS) - 1   # Start mit der letzten (stärksten bzw. RL-)Stufe
 running = True
 while running:
     dt = clock.tick(60)                     # Millisekunden seit dem letzten Frame
@@ -170,6 +199,11 @@ while running:
 
     if anim is not None and now - anim["start"] >= JUMP_TIME * 1000 * (len(anim["path"]) - 1):
         anim = None                         # Animation fertig
+
+    # Hat der Spieler am Zug keinen legalen Zug (alle Figuren eingeklemmt), setzt er aus
+    if anim is None and game.winner is None and ai_job is None and not all_moves(game):
+        game.pass_turn()
+        selected, targets = None, {}
 
     # KI: Rechnung starten, wenn sie am Zug ist; Zug ausführen, sobald er fertig ist
     if anim is None and game.winner is None and computer[game.current]:
@@ -196,12 +230,13 @@ while running:
 
         elif event.type == pygame.KEYDOWN and event.key == pygame.K_r:
             # R = neues Spiel
-            game = Game(N, include_edge=True)
+            game = Game(N, include_edge=INCLUDE_EDGE)
             selected, targets, anim, clocks, ai_job = None, {}, None, [0, 0], None
 
-        elif event.type == pygame.KEYDOWN and event.key == pygame.K_c:
-            # C = Schwarz zwischen Mensch und Computer umschalten
-            computer[1] = not computer[1]
+        elif event.type == pygame.KEYDOWN and event.key in (pygame.K_w, pygame.K_c):
+            # W = Weiß, C = Schwarz zwischen Mensch und Computer umschalten
+            player = 0 if event.key == pygame.K_w else 1
+            computer[player] = not computer[player]
             ai_job = None
             selected, targets = None, {}
 
@@ -236,7 +271,7 @@ while running:
 
     # 4. Punkte
     for c in game.cells:
-        pygame.draw.circle(screen, BLACK, to_pixel(c), 6 * K)
+        pygame.draw.circle(screen, BLACK, to_pixel(c), 6 * K * 4 / N)
 
     # 5. Figuren (die gerade ziehende Figur kommt erst in Schritt 8, damit sie oben liegt)
     for c, player in game.occ.items():
@@ -244,7 +279,7 @@ while running:
             draw_piece(screen, to_pixel(c), player)
 
     # 6. Markierungen: Hover als grauer Ring, Auswahl als gelber Ring
-    ring = 17 * K
+    ring = 17 * K * 4 / N
     if hover_ok and hovered != selected:
         pygame.draw.circle(screen, (90, 90, 90), to_pixel(hovered), ring, width=px(2))
     if selected is not None:
@@ -252,8 +287,8 @@ while running:
 
     # 7. Mögliche Zielfelder als gelbe Punkte, Pfad zum Ziel unter der Maus als Linie
     for t in targets:
-        pygame.draw.circle(screen, HIGHLIGHT, to_pixel(t), 8 * K)
-        pygame.draw.circle(screen, BLACK, to_pixel(t), 8 * K, width=1)
+        pygame.draw.circle(screen, HIGHLIGHT, to_pixel(t), 8 * K * 4 / N)
+        pygame.draw.circle(screen, BLACK, to_pixel(t), 8 * K * 4 / N, width=1)
     if hovered in targets:
         path = [to_pixel(c) for c in targets[hovered]]
         pygame.draw.lines(screen, HIGHLIGHT, False, path, width=px(4))
@@ -274,13 +309,14 @@ while running:
             pygame.draw.line(screen, HIGHLIGHT, (x, y), (x + text.get_width(), y), px(4))
 
     # 10. Unten: aktuelle Einstellung und Tastenbelegung
-    if computer[1]:
-        status = f"Gegner: Computer   |   Stärke: {AI_LEVELS[ai_level][0]}"
-    else:
-        status = "Gegner: Mensch"
+    def who(player):
+        return f"Computer: {AI_LEVELS[ai_level][0]}" if computer[player] else "Mensch"
+    status = f"Weiß: {who(0)}   |   Schwarz: {who(1)}"
     info = font.render(status, True, BLACK)
+    if info.get_width() > W - 2 * margin:            # zu breit: kleinere Schrift
+        info = small_font.render(status, True, BLACK)
     screen.blit(info, info.get_rect(center=(W / 2, H - 55 * K)))
-    keys = small_font.render("C: Mensch / Computer     S: Stärke     R: Neues Spiel", True, (90, 80, 70))
+    keys = small_font.render("W / C: Weiß / Schwarz Mensch oder Computer     S: Stärke     R: Neues Spiel", True, (90, 80, 70))
     screen.blit(keys, keys.get_rect(center=(W / 2, H - 22 * K)))
 
     # 11. Siegmeldung
